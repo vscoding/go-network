@@ -1,148 +1,64 @@
-package main
+// Package proxy provides connection setup shared by the two relay examples.
+package proxy
 
 import (
 	"fmt"
 	"io"
+	"log"
 	"net"
-	"strconv"
 )
 
-// listenerConfig
-// @Description: 监听配置
-type listenerConfig struct {
-	port int
-}
+// Run listens for clients and dials a separate backend connection for each one.
+func Run(args []string, relay func(client, backend *net.TCPConn) error) error {
+	listenAddress := ":3306"
+	backendAddress := "172.100.1.100:3306"
+	if len(args) > 0 {
+		listenAddress = args[0]
+	}
+	if len(args) > 1 {
+		backendAddress = args[1]
+	}
 
-// backendConfig
-// @Description: 请求配置
-type backendConfig struct {
-	host string
-	port int
-}
-
-// createProxy
-//
-//	@Description: user -> listener -> client
-//	              user <- listener <- client
-//	@param lc
-//	@param cc
-func createProxy(lc listenerConfig, cc backendConfig) {
-	fmt.Println("start listening server")
-
-	PORT := ":" + strconv.Itoa(lc.port)
-	l, err := net.Listen("tcp4", PORT)
+	address, err := net.ResolveTCPAddr("tcp4", listenAddress)
 	if err != nil {
-		fmt.Println(err)
-		return
+		return err
 	}
-	defer func(l net.Listener) {
-		err := l.Close()
-		if err != nil {
-			fmt.Println("listener close occurred error")
-		}
-	}(l)
-
-	fmt.Println("start listener at ", PORT)
+	listener, err := net.ListenTCP("tcp4", address)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	log.Printf("listen on %s, forwarding to %s", listener.Addr(), backendAddress)
 
 	for {
-		lConn, err := l.Accept()
+		client, err := listener.AcceptTCP()
 		if err != nil {
-			fmt.Println(err)
-			continue
+			return err
 		}
-
-		// Every time a connection is established, establish a connection to the proxy
-		ccStr := cc.host + ":" + strconv.Itoa(cc.port)
-		fmt.Println("connect to client server", ccStr)
-
-		backConn, err := net.Dial("tcp", ccStr)
-
-		if err != nil {
-			fmt.Println("occurred error when establish a connection to the proxy")
-			return
-		}
-
-		// go listenerTransferData(lConn, cConn)
-		// go clientTransferData(lConn, cConn)
-		go listenerTransferDataByCopy(lConn, backConn)
-		go backendTransferDataByCopy(lConn, backConn)
-
-	}
-
-}
-
-// listenerTransferData
-//
-//	@Description: implement (user -> listener -> client)
-//	@param lConn
-//	@param backConn
-func listenerTransferData(lConn, backConn net.Conn) {
-	lReadBuffer := make([]byte, 4096)
-	for {
-		lLen, lReadErr := lConn.Read(lReadBuffer)
-		if lReadErr != nil {
-			fmt.Println("transfer date from listener's client occurred error")
-			return
-		} else {
-			if lLen > 0 {
-				_, lWriteErr := backConn.Write(lReadBuffer[:lLen])
-				fmt.Printf("transfer data to client (bytes's length is %d)\n", lLen)
-				if lWriteErr != nil {
-					fmt.Println("transfer data to client occurred error !!!")
-					return
-				}
+		go func() {
+			defer client.Close()
+			target, err := net.ResolveTCPAddr("tcp", backendAddress)
+			if err != nil {
+				log.Printf("resolve backend: %v", err)
+				return
 			}
-		}
-	}
-}
-
-// listenerTransferDataByCopy
-//
-//	@Description: implement (user -> listener -> client)
-//	@param lConn
-//	@param backConn
-func listenerTransferDataByCopy(lConn, backConn net.Conn) {
-	_, err := io.Copy(backConn, lConn)
-	if err != nil {
-		fmt.Println("transfer date from listener's client occurred error !")
-		return
-	}
-}
-
-// backendTransferData
-//
-//	@Description: implement (user <- listener <- client)
-//	@param lConn
-//	@param backConn
-func backendTransferData(lConn, backConn net.Conn) {
-	cReadBuffer := make([]byte, 4096)
-	for {
-		cLen, cReadErr := backConn.Read(cReadBuffer)
-		if cReadErr != nil {
-			fmt.Println("transfer date from proxy's server occurred error !")
-			return
-		} else {
-			if cLen > 0 {
-				n, cWriteErr := lConn.Write(cReadBuffer[:cLen])
-				fmt.Printf("transfer data to listener (bytes's length is %d)\n", n)
-				if cWriteErr != nil {
-					fmt.Println("transfer data to listener occurred error !!!")
-					return
-				}
+			backend, err := net.DialTCP("tcp", nil, target)
+			if err != nil {
+				log.Printf("dial backend: %v", err)
+				return
 			}
-		}
+			defer backend.Close()
+			if err := relay(client, backend); err != nil {
+				log.Printf("relay: %v", err)
+			}
+		}()
 	}
 }
 
-// backendTransferDataByCopy
-//
-//	@Description: implement (user <- listener <- client)
-//	@param lConn
-//	@param backConn
-func backendTransferDataByCopy(lConn, backConn net.Conn) {
-	_, err := io.Copy(lConn, backConn)
-	if err != nil {
-		fmt.Println("transfer date from proxy's server occurred error !")
-		return
+// Transfer copies one direction and forwards EOF as a TCP half-close.
+func Transfer(dst, src *net.TCPConn) error {
+	if _, err := io.Copy(dst, src); err != nil {
+		return fmt.Errorf("copy to %s: %w", dst.RemoteAddr(), err)
 	}
+	return dst.CloseWrite()
 }

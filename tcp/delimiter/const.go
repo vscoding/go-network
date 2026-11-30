@@ -1,3 +1,0 @@
-package delimiter
-
-const DELIMITER = '$'
